@@ -14,6 +14,8 @@ interface MultimuseObsidianSettings {
 	cachedUserId: string; // Cached user ID from API key (auto-populated)
 	trackRoleplay: boolean; // Whether to add Roleplay property from folder path
 	trackIsActive: boolean; // Whether to add Is Active? property (defaulting to true)
+	/** Whether to add Scene Date from StageHand / MultiMuse when known. */
+	trackSceneDate: boolean;
 	/** When enabled, Characters + Participants frontmatter push to the API (keyed by Link thread id). */
 	obsidianSourceOfTruth: boolean;
 	/** Create vault notes for *new* tracked threads after this is turned on (not existing history). */
@@ -63,6 +65,7 @@ const DEFAULT_SETTINGS: MultimuseObsidianSettings = {
 	cachedUserId: '', // Auto-populated from API key
 	trackRoleplay: true, // Default: extract Roleplay from folder path
 	trackIsActive: true, // Default: add Is Active? property
+	trackSceneDate: true, // Default: write Scene Date from StageHand when available
 	obsidianSourceOfTruth: false,
 	autoCreateFromTracker: false,
 	trackerImportSeeded: false,
@@ -152,6 +155,10 @@ interface SceneState {
 	posted_since_count?: number | null;
 	initializing?: boolean;
 	source?: string;
+	muse_id?: string | null;
+	current_turn_muse_id?: string | null;
+	current_turn_slot?: number | null;
+	participants?: number | null;
 }
 
 interface SceneQueryResponse {
@@ -170,6 +177,8 @@ interface TrackedThread {
 	guild_name?: string | null;
 	thread_name?: string;
 	scene_name?: string;
+	/** StageHand in-fiction date from MultiMuse tracker (optional). */
+	scene_date?: string;
 	archived?: boolean | null;
 }
 
@@ -393,6 +402,51 @@ function sanitizeNoteTitle(name: string): string {
 	return cleaned || 'Untitled scene';
 }
 
+/** StageHand titles often end with `` - June 08, 2026`` (same rule as MultiMuse storyline sync). */
+function extractSceneDateFromLabel(label: string): string {
+	const text = (label || '').trim();
+	if (!text) return '';
+	const dashIdx = text.lastIndexOf(' - ');
+	if (dashIdx < 0) return '';
+	const suffix = text.slice(dashIdx + 3).trim();
+	if (!suffix) return '';
+	if (/\b\d{4}\b/.test(suffix) || /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(suffix)) {
+		return suffix.slice(0, 120);
+	}
+	return '';
+}
+
+/** Freeform StageHand display date (kept as ``Scene Date``). */
+const SCENE_DATE_KEY = 'Scene Date';
+/**
+ * Gregorian ISO twin for Calendar Bases (Obsidian date property).
+ * No spaces — Calendar Bases ``getAsPropertyId`` / drag-update expect ``note.PropName``.
+ */
+const SCENE_DATE_ISO_KEY = 'SceneDate';
+/** Legacy key written by an earlier pass; migrated to {@link SCENE_DATE_ISO_KEY}. */
+const SCENE_DATE_ISO_LEGACY_KEY = 'Scene Date ISO';
+
+/**
+ * Best-effort Gregorian ``YYYY-MM-DD`` for Calendar Bases.
+ * Returns empty for fantasy / custom-calendar labels that Date.parse cannot map.
+ */
+function sceneDateToIso(raw: string): string {
+	const value = (raw || '').trim();
+	if (!value) return '';
+	const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ].*)?$/.exec(value);
+	if (iso) {
+		return `${iso[1]}-${iso[2]}-${iso[3]}`;
+	}
+	const parsed = Date.parse(value);
+	if (!Number.isFinite(parsed)) return '';
+	const d = new Date(parsed);
+	const year = d.getFullYear();
+	if (year < 1000 || year > 9999) return '';
+	const month = String(d.getMonth() + 1).padStart(2, '0');
+	const day = String(d.getDate()).padStart(2, '0');
+	return `${year}-${month}-${day}`;
+}
+
 function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -580,6 +634,15 @@ export default class MultimuseObsidian extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: 'fill-blank-scene-dates',
+			name: 'Fill blank Scene Dates from tracker',
+			icon: 'calendar',
+			callback: () => {
+				void this.fillBlankSceneDatesNow();
+			}
+		});
+
 		if (!Platform.isMobile) {
 			this.addRibbonIcon('file-plus', 'Create new scene', () => {
 				void this.createNewScene();
@@ -719,6 +782,9 @@ export default class MultimuseObsidian extends Plugin {
 		}
 		if (typeof this.settings.autoCreateFromTracker !== 'boolean') {
 			this.settings.autoCreateFromTracker = false;
+		}
+		if (typeof this.settings.trackSceneDate !== 'boolean') {
+			this.settings.trackSceneDate = true;
 		}
 		const folderMap: Record<string, string> = this.settings.guildFolderMap;
 		for (const guildId of Object.keys(folderMap)) {
@@ -1026,6 +1092,7 @@ export default class MultimuseObsidian extends Plugin {
 		])];
 		const participantsA = typeof a.participants === 'number' ? a.participants : parseInt(String(a.participants || '0'), 10);
 		const participantsB = typeof b.participants === 'number' ? b.participants : parseInt(String(b.participants || '0'), 10);
+		const sceneDate = (b.scene_date || a.scene_date || '').trim() || undefined;
 		return {
 			...a,
 			...b,
@@ -1034,6 +1101,7 @@ export default class MultimuseObsidian extends Plugin {
 			guild_name: b.guild_name || a.guild_name,
 			thread_name: b.thread_name || a.thread_name,
 			scene_name: this.preferredLiveSceneName(a, b),
+			scene_date: sceneDate,
 			participants: Math.max(
 				!isNaN(participantsA) ? participantsA : 0,
 				!isNaN(participantsB) ? participantsB : 0,
@@ -1041,6 +1109,114 @@ export default class MultimuseObsidian extends Plugin {
 				2
 			),
 		};
+	}
+
+	private trackedSceneDate(thread: TrackedThread | null | undefined): string {
+		const direct = String(thread?.scene_date || '').trim().slice(0, 120);
+		if (direct) return direct;
+		for (const label of [thread?.scene_name, thread?.thread_name]) {
+			const extracted = extractSceneDateFromLabel(String(label || ''));
+			if (extracted) return extracted;
+		}
+		return '';
+	}
+
+	private frontmatterSceneDate(frontmatter: FrontmatterData | null | undefined): string {
+		if (!frontmatter) return '';
+		return frontmatterValueToString(frontmatter[SCENE_DATE_KEY], '').trim();
+	}
+
+	private frontmatterSceneDateIso(frontmatter: FrontmatterData | null | undefined): string {
+		if (!frontmatter) return '';
+		const current = frontmatterValueToString(frontmatter[SCENE_DATE_ISO_KEY], '').trim();
+		if (current) return current;
+		return frontmatterValueToString(frontmatter[SCENE_DATE_ISO_LEGACY_KEY], '').trim();
+	}
+
+	/** Attach Gregorian ISO twin when the freeform Scene Date is Date.parse-able. */
+	private attachSceneDateIso(
+		frontmatter: Record<string, FrontmatterValue>,
+		sceneDate: string,
+	): void {
+		const iso = sceneDateToIso(sceneDate);
+		if (iso) {
+			frontmatter[SCENE_DATE_ISO_KEY] = iso;
+		}
+	}
+
+	/** Best-effort Scene Date lookup for Create New Scene when the thread is already tracked. */
+	private async lookupTrackedSceneDate(threadId: string): Promise<string> {
+		const id = String(threadId || '').trim();
+		if (!id || !this.settings.trackSceneDate || !this.getApiKey()) {
+			return '';
+		}
+		const userId = await this.getPrimaryUserId();
+		if (!userId) {
+			return '';
+		}
+		try {
+			const trackedUrl = `${this.getBotApiUrl()}/api/v1/threads/tracked?user_id=${userId}`;
+			const trackedResponse = await requestUrl({
+				url: trackedUrl,
+				method: 'GET',
+				headers: this.getApiHeaders(),
+				throw: false,
+			});
+			if (trackedResponse.status !== 200) {
+				return '';
+			}
+			const trackedData = parseJson<TrackedThreadsResponse>(trackedResponse.text);
+			const threads = Array.isArray(trackedData.threads) ? trackedData.threads : [];
+			const match = threads.find((thread) => String(thread.thread_id || '').trim() === id);
+			return this.trackedSceneDate(match);
+		} catch {
+			return '';
+		}
+	}
+
+	/**
+	 * Write freeform Scene Date and, when Gregorian-parseable, SceneDate for Calendar Bases.
+	 * Never overwrites an existing Scene Date; fills blank ISO from the freeform value.
+	 */
+	private async applySceneDateFrontmatter(
+		file: TFile,
+		frontmatter: FrontmatterData | null | undefined,
+		sceneDate: string,
+		opts?: { forceWriteOnCreate?: boolean }
+	): Promise<boolean> {
+		if (!this.settings.trackSceneDate) {
+			return false;
+		}
+		const dateVal = sceneDate.trim().slice(0, 120);
+		const current = this.frontmatterSceneDate(frontmatter);
+		const canonicalIso = frontmatter
+			? frontmatterValueToString(frontmatter[SCENE_DATE_ISO_KEY], '').trim()
+			: '';
+		const legacyIso = frontmatter
+			? frontmatterValueToString(frontmatter[SCENE_DATE_ISO_LEGACY_KEY], '').trim()
+			: '';
+		let changed = false;
+
+		if (dateVal) {
+			if (!current || opts?.forceWriteOnCreate) {
+				if (current !== dateVal) {
+					await this.updateFrontmatter(file, SCENE_DATE_KEY, dateVal);
+					changed = true;
+				}
+			}
+		}
+
+		const sourceForIso = (current || dateVal).trim();
+		const iso = sceneDateToIso(sourceForIso) || legacyIso;
+		const shouldWriteIso =
+			Boolean(iso) &&
+			(opts?.forceWriteOnCreate || !canonicalIso) &&
+			canonicalIso !== iso;
+		if (shouldWriteIso) {
+			await this.updateFrontmatter(file, SCENE_DATE_ISO_KEY, iso);
+			changed = true;
+		}
+		return changed;
 	}
 
 	private async createNoteFromLiveTrackerEvent(thread: TrackedThread): Promise<void> {
@@ -1547,6 +1723,11 @@ export default class MultimuseObsidian extends Plugin {
 			const queriedPaths = new Set<string>();
 			let updatedCount = 0;
 
+			if (this.settings.trackSceneDate) {
+				const filledDates = await this.fillBlankSceneDatesFromTracker(trackedThreads);
+				updatedCount += filledDates;
+			}
+
 			// Phase 1 (API-first): one scene at a time so Send as Muse can jump the queue sooner.
 			for (const [scenePath, threadInfo] of scenePathMap) {
 				if (generation !== this.pollGeneration) {
@@ -1574,6 +1755,11 @@ export default class MultimuseObsidian extends Plugin {
 					}
 
 					queriedPaths.add(file.path);
+					const dateFilled = await this.applySceneDateFrontmatter(
+						file,
+						frontmatter,
+						this.trackedSceneDate(threadInfo),
+					);
 					const updated = await this.queryTrackedSceneByThreadId(
 						file,
 						threadInfo.thread_id,
@@ -1581,7 +1767,7 @@ export default class MultimuseObsidian extends Plugin {
 						'checkAllThreadsViaBotApi',
 						opts
 					);
-					if (updated) {
+					if (updated || dateFilled) {
 						updatedCount++;
 					}
 					if (generation !== this.pollGeneration) {
@@ -1615,6 +1801,11 @@ export default class MultimuseObsidian extends Plugin {
 							continue;
 						}
 						queriedPaths.add(file.path);
+						const dateFilled = await this.applySceneDateFrontmatter(
+							file,
+							frontmatter,
+							this.trackedSceneDate(thread),
+						);
 						const updated = await this.queryTrackedSceneByThreadId(
 							file,
 							threadId,
@@ -1622,7 +1813,7 @@ export default class MultimuseObsidian extends Plugin {
 							'checkAllThreadsViaBotApi',
 							opts
 						);
-						if (updated) {
+						if (updated || dateFilled) {
 							updatedCount++;
 						}
 						if (generation !== this.pollGeneration) {
@@ -1710,6 +1901,101 @@ export default class MultimuseObsidian extends Plugin {
 		return scenePathMap;
 	}
 
+	async fillBlankSceneDatesNow(): Promise<void> {
+		if (!this.settings.trackSceneDate) {
+			new Notice('Track scene date property is off in settings.');
+			return;
+		}
+		if (!this.getApiKey()) {
+			new Notice('API key must be configured in settings.');
+			return;
+		}
+		const userId = await this.getPrimaryUserId();
+		if (!userId) {
+			new Notice('Failed to get user ID from API key. Please check your API key.');
+			return;
+		}
+		try {
+			const trackedUrl = `${this.getBotApiUrl()}/api/v1/threads/tracked?user_id=${userId}`;
+			const trackedResponse = await requestUrl({
+				url: trackedUrl,
+				method: 'GET',
+				headers: this.getApiHeaders(),
+				throw: false,
+			});
+			if (trackedResponse.status !== 200) {
+				this.handleApiError(trackedResponse, 'fillBlankSceneDatesNow');
+				new Notice('Failed to load tracked threads.');
+				return;
+			}
+			const trackedData = parseJson<TrackedThreadsResponse>(trackedResponse.text);
+			const threads = Array.isArray(trackedData.threads) ? trackedData.threads : [];
+			const filled = await this.fillBlankSceneDatesFromTracker(threads);
+			new Notice(
+				filled > 0
+					? `Filled Scene Date on ${filled} scene note(s).`
+					: 'No blank Scene Dates could be filled (tracker has no date, or notes already have one).'
+			);
+		} catch (error) {
+			console.error('fillBlankSceneDatesNow failed', error);
+			new Notice('Failed to fill Scene Dates.');
+		}
+	}
+
+	/** Fill blank ``Scene Date`` / ``Scene Date ISO`` on active vault notes linked to tracked threads. */
+	async fillBlankSceneDatesFromTracker(trackedThreads: TrackedThread[]): Promise<number> {
+		if (!this.settings.trackSceneDate) {
+			return 0;
+		}
+		const byThread = new Map<string, TrackedThread>();
+		for (const thread of trackedThreads) {
+			const threadId = String(thread.thread_id || '').trim();
+			if (!threadId) continue;
+			byThread.set(threadId, thread);
+		}
+
+		let filled = 0;
+		const filesByThread = this.getExistingSceneFilesByThreadId();
+		const seenPaths = new Set<string>();
+		for (const [threadId, thread] of byThread) {
+			const dateVal = this.trackedSceneDate(thread);
+			const files = filesByThread.get(threadId) || [];
+			for (const file of files) {
+				if (this.recentlyCreatedFiles.has(file.path) || seenPaths.has(file.path)) {
+					continue;
+				}
+				seenPaths.add(file.path);
+				const cache = this.app.metadataCache.getFileCache(file);
+				const frontmatter = this.getFrontmatter(cache);
+				if (!frontmatter || !this.isSceneMarkedActive(frontmatter)) {
+					continue;
+				}
+				// Prefer tracker date; otherwise derive ISO from an existing freeform Scene Date.
+				const source = dateVal || this.frontmatterSceneDate(frontmatter);
+				if (!source) continue;
+				if (await this.applySceneDateFrontmatter(file, frontmatter, source)) {
+					filled += 1;
+				}
+			}
+		}
+
+		// Notes with Scene Date text but no tracker hit still get an ISO twin when parseable.
+		for (const file of this.getActiveSceneFiles()) {
+			if (seenPaths.has(file.path) || this.recentlyCreatedFiles.has(file.path)) {
+				continue;
+			}
+			const cache = this.app.metadataCache.getFileCache(file);
+			const frontmatter = this.getFrontmatter(cache);
+			if (!frontmatter) continue;
+			const existing = this.frontmatterSceneDate(frontmatter);
+			if (!existing) continue;
+			if (await this.applySceneDateFrontmatter(file, frontmatter, existing)) {
+				filled += 1;
+			}
+		}
+		return filled;
+	}
+
 	async queryTrackedSceneByThreadId(
 		file: TFile,
 		threadId: string | number,
@@ -1740,7 +2026,29 @@ export default class MultimuseObsidian extends Plugin {
 		const charactersParam = characters.join(',');
 		const participants = this.parseParticipantsFromFrontmatter(frontmatter);
 		const forceQ = opts?.force ? '&force=1' : '';
-		const queryUrl = `${this.getBotApiUrl()}/api/v1/scenes/query?thread_id=${threadId}&characters=${encodeURIComponent(charactersParam)}&user_id=${userId}&participants=${participants}${forceQ}`;
+		const museId = await this.resolveSceneMuseId(characters);
+		const museQ = museId ? `&muse_id=${encodeURIComponent(museId)}` : '';
+		// Prefer shared scene state when muse_id is known (unified whose-turn).
+		if (museId) {
+			const stateUrl = `${this.getBotApiUrl()}/api/v1/scenes/state?thread_id=${threadId}&user_id=${userId}&muse_id=${encodeURIComponent(museId)}`;
+			const stateResponse = await this.enqueuePollGet(() => requestUrl({
+				url: stateUrl,
+				method: 'GET',
+				headers: this.getApiHeaders(),
+				throw: false
+			}));
+			if (stateResponse.status === 200) {
+				const stateData = parseJson<{ tracked?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
+				const shared = stateData.state ?? stateData.scene;
+				if (stateData.tracked && shared) {
+					const repliedValue = shared.replied ?? shared.is_from_character;
+					if (repliedValue !== undefined && repliedValue !== null) {
+						return await this.updateSceneFromState(file, cache, { ...shared, replied: repliedValue });
+					}
+				}
+			}
+		}
+		const queryUrl = `${this.getBotApiUrl()}/api/v1/scenes/query?thread_id=${threadId}&characters=${encodeURIComponent(charactersParam)}&user_id=${userId}&participants=${participants}${museQ}${forceQ}`;
 
 		const queryResponse = await this.enqueuePollGet(() => requestUrl({
 			url: queryUrl,
@@ -1828,7 +2136,28 @@ export default class MultimuseObsidian extends Plugin {
 				return false;
 			}
 			const forceQ = opts?.force ? '&force=1' : '';
-			const url = `${this.getBotApiUrl()}/api/v1/scenes/query?thread_id=${threadId}&characters=${encodeURIComponent(charactersParam)}&user_id=${primaryUserId}&participants=${this.parseParticipantsFromFrontmatter(frontmatter)}${forceQ}`;
+			const museId = await this.resolveSceneMuseId(characters);
+			const museQ = museId ? `&muse_id=${encodeURIComponent(museId)}` : '';
+			if (museId) {
+				const stateUrl = `${this.getBotApiUrl()}/api/v1/scenes/state?thread_id=${threadId}&user_id=${primaryUserId}&muse_id=${encodeURIComponent(museId)}`;
+				const stateResponse = await this.enqueuePollGet(() => requestUrl({
+					url: stateUrl,
+					method: 'GET',
+					headers: this.getApiHeaders(),
+					throw: false
+				}));
+				if (stateResponse.status === 200) {
+					const stateData = parseJson<{ tracked?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
+					const shared = stateData.state ?? stateData.scene;
+					if (stateData.tracked && shared) {
+						const repliedValue = shared.replied ?? shared.is_from_character;
+						if (repliedValue !== undefined && repliedValue !== null) {
+							return await this.updateSceneFromState(file, cache, { ...shared, replied: repliedValue });
+						}
+					}
+				}
+			}
+			const url = `${this.getBotApiUrl()}/api/v1/scenes/query?thread_id=${threadId}&characters=${encodeURIComponent(charactersParam)}&user_id=${primaryUserId}&participants=${this.parseParticipantsFromFrontmatter(frontmatter)}${museQ}${forceQ}`;
 
 			const response = await this.enqueuePollGet(() => requestUrl({
 				url: url,
@@ -2714,6 +3043,13 @@ export default class MultimuseObsidian extends Plugin {
 				if (this.settings.trackIsActive) {
 					frontmatter['Is Active?'] = true;
 				}
+				if (this.settings.trackSceneDate) {
+					const sceneDate = this.trackedSceneDate(thread);
+					if (sceneDate) {
+						frontmatter[SCENE_DATE_KEY] = sceneDate;
+						this.attachSceneDateIso(frontmatter, sceneDate);
+					}
+				}
 
 				this.markFileRecentlyCreated(filePath);
 				if (filesForThread.length > 0) {
@@ -2809,6 +3145,32 @@ export default class MultimuseObsidian extends Plugin {
 
 	getSortedCharacterNames(frontmatter: FrontmatterData): string[] {
 		return sortNamesAlphabetically(this.getCharacterNames(frontmatter));
+	}
+
+	/**
+	 * Resolve muse_id for scene state queries (prefer first Characters entry owned by this user).
+	 * Enables shared tracked-scene whose-turn without name-only matching.
+	 */
+	async resolveSceneMuseId(characters: string[]): Promise<string | null> {
+		if (!characters.length) {
+			return null;
+		}
+		try {
+			const primaryUserId = await this.getPrimaryUserId();
+			const muses = primaryUserId
+				? await this.getMusesForUserIds([primaryUserId])
+				: await this.fetchMusesListFromApi([]);
+			for (const name of characters) {
+				const match = this.findMuseMatch(muses, name);
+				const mid = (match?.muse_id || '').trim();
+				if (mid) {
+					return mid;
+				}
+			}
+		} catch (error) {
+			console.debug('resolveSceneMuseId failed', error);
+		}
+		return null;
 	}
 
 	parseParticipantsFromFrontmatter(frontmatter: FrontmatterData): number {
@@ -3086,6 +3448,14 @@ export default class MultimuseObsidian extends Plugin {
 			frontmatter['Is Active?'] = true;
 		}
 
+		if (this.settings.trackSceneDate) {
+			const trackedDate = await this.lookupTrackedSceneDate(threadInfo.threadId);
+			if (trackedDate) {
+				frontmatter[SCENE_DATE_KEY] = trackedDate;
+				this.attachSceneDateIso(frontmatter, trackedDate);
+			}
+		}
+
 		const content = this.formatFrontmatterYaml(frontmatter);
 
 		// Ensure all folders in the path exist (create recursively)
@@ -3214,6 +3584,14 @@ export default class MultimuseObsidian extends Plugin {
 		if (this.settings.trackIsActive) {
 			lines.push("  'Is Active?':", '    displayName: Is Active?');
 		}
+		if (this.settings.trackSceneDate) {
+			lines.push(
+				`  '${SCENE_DATE_KEY}':`,
+				`    displayName: ${SCENE_DATE_KEY}`,
+				`  '${SCENE_DATE_ISO_KEY}':`,
+				`    displayName: ${SCENE_DATE_ISO_KEY}`,
+			);
+		}
 		lines.push(
 			'  Created:',
 			'    displayName: Created',
@@ -3235,7 +3613,25 @@ export default class MultimuseObsidian extends Plugin {
 		if (this.settings.trackIsActive) {
 			lines.push("      - 'Is Active?'");
 		}
+		if (this.settings.trackSceneDate) {
+			lines.push(`      - '${SCENE_DATE_KEY}'`, `      - '${SCENE_DATE_ISO_KEY}'`);
+		}
 		lines.push('      - Created');
+		if (this.settings.trackSceneDate) {
+			lines.push(
+				'  - type: calendar',
+				'    name: Scene Calendar',
+				'    filters:',
+				'      and:',
+				'        - file.ext == "md"',
+				`        - file.inFolder(${folderLit})`,
+			);
+			if (this.settings.trackIsActive) {
+				lines.push('        - \'note["Is Active?"] == true\'');
+			}
+			// Calendar Bases getAsPropertyId expects note.PropName (not note["Prop Name"] filter syntax).
+			lines.push(`    startDate: note.${SCENE_DATE_ISO_KEY}`);
+		}
 		return lines.join('\n') + '\n';
 	}
 
@@ -3993,6 +4389,11 @@ class MultimuseObsidianSettingTab extends PluginSettingTab {
 						control: { type: 'toggle', key: 'trackIsActive' },
 					},
 					{
+						name: 'Track scene date property',
+						desc: 'Add Scene Date (freeform) and SceneDate (Gregorian YYYY-MM-DD for Calendar Bases) from StageHand. Fills blanks only; does not overwrite values you set.',
+						control: { type: 'toggle', key: 'trackSceneDate' },
+					},
+					{
 						name: 'Obsidian as source of truth',
 						desc: 'Push Characters and Participants edits from scene frontmatter to MultiMuse using the thread id in Link.',
 						render: (setting: Setting) => {
@@ -4029,14 +4430,21 @@ class MultimuseObsidianSettingTab extends PluginSettingTab {
 					void this.plugin.syncMuses().then(() => new Notice('Muses synced!'));
 				},
 			},
-			{
-				name: 'Manual check',
-				desc: 'Check Discord threads now.',
-				action: () => {
-					void this.plugin.checkAllThreads({ force: true });
-					new Notice('Checking Discord threads...');
-				},
-			},
+					{
+						name: 'Manual check',
+						desc: 'Check Discord threads now (also fills blank Scene Dates when that property is on).',
+						action: () => {
+							void this.plugin.checkAllThreads({ force: true });
+							new Notice('Checking Discord threads...');
+						},
+					},
+					{
+						name: 'Fill blank Scene Dates',
+						desc: 'Write Scene Date + SceneDate (when Gregorian-parseable) onto active notes that are missing them. Use SceneDate as the Calendar Bases start date.',
+						action: () => {
+							void this.plugin.fillBlankSceneDatesNow();
+						},
+					},
 			{
 				type: 'group',
 				heading: 'How it works',

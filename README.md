@@ -34,7 +34,7 @@ Install via the Obsidian plugin library
 3. Your Discord user ID will be automatically detected from the API key
 4. Adjust paths and property toggles if you want something other than the defaults:
    - **Scenes Folder**: Where scene notes live (default: `RP Scenes`)
-   - **Track Roleplay Property** / **Track Is Active? Property**: Match how you want new scenes to get frontmatter (defaults on)
+   - **Track Roleplay Property** / **Track Is Active? Property** / **Track Scene Date Property**: Match how you want new scenes to get frontmatter (defaults on)
    - **Obsidian Base Path**: Optional. Leave empty for first-time setup (see below), or set to a `.base` or `.md` file you already use
    - **Enable Polling** / **Poll Interval**: How often threads are checked
 
@@ -48,7 +48,7 @@ Use a single command to create your scenes folder and a Base aligned with your s
    - If **Obsidian Base Path** is empty, create `<Scenes Folder>/MultiMuse Scenes.base` (native Obsidian Base) and save that path in settings
    - If **Obsidian Base Path** is set to a path ending in `.base` or `.md` that does not exist yet, create that file instead and keep the path as configured
 
-**Native `.base` file:** The generated Base lists markdown files under your scenes folder, filters to **Is Active?** = true when that property toggle is on, and shows columns for `Link`, `Characters`, optional `Roleplay` / `Is Active?`, `Participants`, `Replied?`, and `Created`. Requires an Obsidian version that supports **Bases**.
+**Native `.base` file:** The generated Base lists markdown files under your scenes folder, filters to **Is Active?** = true when that property toggle is on, and shows columns for `Link`, `Characters`, optional `Roleplay` / `Is Active?` / `Scene Date`, `Participants`, `Replied?`, and `Created`. Requires an Obsidian version that supports **Bases**.
 
 **Markdown `.md` tracker:** If your Base path ends in `.md`, the command creates a starter pipe table. The plugin can append rows to that table when you create or sync scenes (it does not edit `.base` files programmatically; use the Base UI for those).
 
@@ -100,6 +100,8 @@ Roleplay: For The Greeks
 Participants: 2
 Replied?: false
 Is Active?: true
+Scene Date: June 08, 2026
+Scene Date ISO: 2026-06-08
 Created: 2024-01-15
 ---
 
@@ -112,10 +114,13 @@ Created: 2024-01-15
 
 **Auto-updated fields:**
 - `Replied?`: Automatically updated by the plugin (true = you replied, false = need to reply). Participants is not overwritten—you can always edit it in frontmatter.
+- `Scene Date`: Filled from StageHand when MultiMuse knows the in-fiction date and the property is blank (never overwrites a value you set)
+- `Scene Date ISO`: Gregorian `YYYY-MM-DD` twin when Scene Date is Date.parse-able — use this as the **Calendar Bases** start date. Fantasy / custom-calendar labels stay text-only on Scene Date.
 
 **Auto-added fields (if enabled in settings):**
 - `Roleplay`: Extracted from folder path (e.g., "For The Greeks" from "RP Scenes/For The Greeks/Twin Flames")
 - `Is Active?`: Automatically set to `true` for new scenes
+- `Scene Date` / `Scene Date ISO`: StageHand in-fiction date when available on create/import
 
 ## Commands
 
