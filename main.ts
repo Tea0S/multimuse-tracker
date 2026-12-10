@@ -155,15 +155,19 @@ interface SceneState {
 	posted_since_count?: number | null;
 	initializing?: boolean;
 	source?: string;
+	v2_readers?: boolean;
 	muse_id?: string | null;
 	current_turn_muse_id?: string | null;
 	current_turn_slot?: number | null;
 	participants?: number | null;
+	roster?: unknown[] | null;
 }
 
 interface SceneQueryResponse {
 	tracked?: boolean;
+	v2_readers?: boolean;
 	state?: SceneState | null;
+	scene?: SceneState | null;
 }
 
 interface TrackedThread {
@@ -2028,7 +2032,7 @@ export default class MultimuseObsidian extends Plugin {
 		const forceQ = opts?.force ? '&force=1' : '';
 		const museId = await this.resolveSceneMuseId(characters);
 		const museQ = museId ? `&muse_id=${encodeURIComponent(museId)}` : '';
-		// Prefer shared scene state when muse_id is known (unified whose-turn).
+		// Prefer shared scene state when muse_id is known (unified whose-turn / DB-primary).
 		if (museId) {
 			const stateUrl = `${this.getBotApiUrl()}/api/v1/scenes/state?thread_id=${threadId}&user_id=${userId}&muse_id=${encodeURIComponent(museId)}`;
 			const stateResponse = await this.enqueuePollGet(() => requestUrl({
@@ -2038,12 +2042,22 @@ export default class MultimuseObsidian extends Plugin {
 				throw: false
 			}));
 			if (stateResponse.status === 200) {
-				const stateData = parseJson<{ tracked?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
+				const stateData = parseJson<{ tracked?: boolean; v2_readers?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
 				const shared = stateData.state ?? stateData.scene;
 				if (stateData.tracked && shared) {
 					const repliedValue = shared.replied ?? shared.is_from_character;
+					const dbPrimary = !!(
+						shared.v2_readers ||
+						stateData.v2_readers ||
+						shared.source === 'tracked_scenes_v2' ||
+						Array.isArray(shared.roster)
+					);
 					if (repliedValue !== undefined && repliedValue !== null) {
 						return await this.updateSceneFromState(file, cache, { ...shared, replied: repliedValue });
+					}
+					// Shared scene exists (incl. pending turn) — do not Discord-scan via /scenes/query.
+					if (dbPrimary) {
+						return true;
 					}
 				}
 			}
@@ -2147,12 +2161,22 @@ export default class MultimuseObsidian extends Plugin {
 					throw: false
 				}));
 				if (stateResponse.status === 200) {
-					const stateData = parseJson<{ tracked?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
+					const stateData = parseJson<{ tracked?: boolean; v2_readers?: boolean; state?: SceneState | null; scene?: SceneState | null }>(stateResponse.text);
 					const shared = stateData.state ?? stateData.scene;
 					if (stateData.tracked && shared) {
 						const repliedValue = shared.replied ?? shared.is_from_character;
+						const dbPrimary = !!(
+							shared.v2_readers ||
+							stateData.v2_readers ||
+							shared.source === 'tracked_scenes_v2' ||
+							Array.isArray(shared.roster)
+						);
 						if (repliedValue !== undefined && repliedValue !== null) {
 							return await this.updateSceneFromState(file, cache, { ...shared, replied: repliedValue });
+						}
+						// Shared scene exists (incl. pending turn) — do not Discord-scan via /scenes/query.
+						if (dbPrimary) {
+							return true;
 						}
 					}
 				}
